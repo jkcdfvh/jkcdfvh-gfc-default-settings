@@ -1,0 +1,231 @@
+name: Building Package
+
+on:
+  workflow_call:
+    secrets:
+      PASSWD:
+        required: true
+      USERS:
+        required: true
+      HOST: 
+        required: true
+      UPATH: 
+        required: true
+      UPROGRAM: 
+        required: true
+      UPORT: 
+        required: true
+
+    inputs:
+      arch:
+        type: string
+        description: 'Rootfs Arch'
+        required: true
+
+      rootfs-codename:
+        type: string
+        description: 'Rootfs Codename'
+        required: true
+
+      rootfs-source:
+        type: string
+        description: 'Rootfs Source Url'
+        required: true
+
+      gxde-codename:
+        type: string
+        description: 'GXDE OS Codename'
+        required: true
+
+      gxde-codename-upload:
+        type: string
+        description: 'GXDE OS Codename'
+        required: true
+
+      gxde-is-backport:
+        type: boolean
+        description: 'Is build with backport'
+        required: false
+
+      gxde-cross-arch:
+        type: string
+        description: 'Build deb to which arch'
+        required: false
+
+      rootfs-use-prebuilt:
+        type: boolean
+        description: 'Download prebuilt rootfs from GXDE-OS/GXDE debian-rootfs release instead of debootstrap'
+        required: false
+        default: false
+
+      display-name:
+        required: false
+        type: string
+
+
+
+env:
+  REPOSITORY: https://github.com/GXDE-OS/GXDE  
+  BOTTLEPATH: system-bottle
+
+jobs:
+  build:
+    if: github.repository_owner == 'GXDE-OS'
+    name: ${{ inputs.display-name || 'Build Job' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Check Debian architecture support
+        id: check
+        env:
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          control=source/debian/control
+          if [[ ! -f $control && -f source/debian/control.in ]]; then
+            control=source/debian/control.in
+          fi
+          if [[ ! -f $control ]]; then
+            echo "No debian/control found, continue build"
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          supported=false
+          archPatterns=$(sed -n 's/^Architecture:[[:space:]]*//p' "$control" | tr ' ' '\n' | sed '/^$/d' | sort -u)
+          if [[ -z $archPatterns ]]; then
+            echo "No Architecture field found, continue build"
+            supported=true
+          else
+            while IFS= read -r archPattern; do
+              if [[ $archPattern == all ]]; then
+                if [[ $TARGET_ARCH == amd64 ]]; then
+                  supported=true
+                fi
+              elif dpkg-architecture -a "$TARGET_ARCH" -i "$archPattern" 2>/dev/null; then
+                supported=true
+              fi
+            done <<< "$archPatterns"
+          fi
+
+          if [[ $supported == true ]]; then
+            echo "$TARGET_ARCH is supported by $control, continue build"
+          else
+            echo "::notice::$control does not support $TARGET_ARCH, skip build"
+          fi
+          echo "supported=$supported" >> "$GITHUB_OUTPUT"
+
+      - name: Clone Repository To Get Script
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          #apt update
+          #apt install sudo git -y
+          git clone $REPOSITORY --depth=1
+          mv $(basename $REPOSITORY)/* . -v
+          mv $(basename $REPOSITORY)/.* . -v | true
+
+      - name: Configure Base System
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          if [[ ${{ inputs.gxde-is-backport }} == true ]]; then
+            isBackport=backport
+          fi
+          export REPO_BRANCH=${{ github.ref_name }}
+          if [[ ${{ inputs.rootfs-use-prebuilt }} == true ]]; then
+            usePrebuilt=1
+            rootfsUrl=https://github.com/GXDE-OS/GXDE/releases/download/debian-rootfs/debian-rootfs-${{ inputs.arch }}-${{ inputs.rootfs-codename }}.tar.zst
+          fi
+          env GXDE_ARCH=${{ inputs.arch }} GXDE_CROSS_ARCH=${{ inputs.gxde-cross-arch }} \
+            USE_PREBUILT_ROOTFS=$usePrebuilt ROOTFS_URL=$rootfsUrl \
+            bash .github/workflows/configure-building-enviroment-base-system.sh ${{ inputs.arch }} \
+            ${{ inputs.rootfs-codename }} \
+            $REPOSITORY \
+            https://github.com/$GITHUB_REPOSITORY \
+            ${{ inputs.rootfs-source }} \
+            ${{ github.ref_name }} \
+            ${{ inputs.gxde-codename-upload }} \
+            $isBackport
+
+      - name: Building ${{ GITHUB.repository }}
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          export gitPath=$(basename $GITHUB_REPOSITORY)
+          if [[ -f system-bottle/$gitPath/debian/control ]]; then
+            env gitPath=$gitPath bash .github/workflows/run-command-in-chroot.sh \
+              env GXDE_ARCH=${{ inputs.arch }} GXDE_CODENAME=${{ inputs.gxde-codename }} \
+              GXDE_ARCH=${{ inputs.arch }} GXDE_CROSS_ARCH=${{ inputs.gxde-cross-arch }} GO111MODULE=off \
+              DEBIAN_FRONTEND=noninteractive \
+              dpkg-buildpackage -b
+          else
+            env gitPath=$gitPath bash .github/workflows/run-command-in-chroot.sh \
+              env GXDE_ARCH=${{ inputs.arch }} GXDE_CODENAME=${{ inputs.gxde-codename }} \
+              GXDE_ARCH=${{ inputs.arch }} GXDE_CROSS_ARCH=${{ inputs.gxde-cross-arch }} GO111MODULE=off \
+              DEBIAN_FRONTEND=noninteractive \
+              bash build-deb.sh
+          fi
+          cp $BOTTLEPATH/*.deb . -rv
+          sudo rename 's/\.deb$/_${{ inputs.gxde-codename }}.deb/' *.deb
+
+      - name: Remove Debug Package
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          cd $BOTTLEPATH
+          echo -e "ls -1 | grep dbgsym | grep .deb | grep -v dtk | grep -v qt | grep -v dock | grep -v gxtk\nexit 0" | sudo tee remove-deb.sh
+          removeDeb=$(bash remove-deb.sh)
+          sudo rm -rf $removeDeb
+          echo -e "ls -1 | grep dbg_ | grep .deb | grep -v dtk | grep -v qt | grep -v dock | grep -v gxtk\nexit 0" | sudo tee remove-deb.sh
+          removeDeb=$(bash remove-deb.sh)
+          sudo rm -rf $removeDeb
+          sudo rm -rf linux-libc-dev_*_hetao.deb
+
+      - name: Pack tar
+        if: steps.check.outputs.supported == 'true'
+        run: |
+          cd $BOTTLEPATH
+          sudo tar -cvf ../deb-$(date +%s).tar *.deb 
+
+      - name: Push
+        if: steps.check.outputs.supported == 'true'
+        env:
+          UPASSWD: ${{ secrets.PASSWD }}
+          UUSERS: ${{ secrets.USERS }}
+          UHOST: ${{ secrets.HOST }}
+          UPATH: ${{ secrets.UPATH }}
+          UPROGRAM: ${{ secrets.UPROGRAM }}
+          UPORT: ${{ secrets.UPORT }}
+        run: |
+          sudo apt update
+          sudo apt install sshpass -y
+          mkdir -p ~/.ssh/
+          ssh-keyscan -p $UPORT -H $UHOST >> ~/.ssh/known_hosts
+          tarName=$(ls | grep .tar | head -n 1)
+          sshpass -p "$UPASSWD" rsync -e "ssh -p $UPORT" $tarName $UUSERS@$UHOST:$UPATH
+          sshpass -p "$UPASSWD" ssh $UUSERS@$UHOST -p $UPORT $UPROGRAM ${{ inputs.gxde-codename-upload }} $UPATH/$tarName > /dev/null
+
+      - name: Create changelog text
+        id: changelog
+        uses: loopwerk/tag-changelog@v1
+        if: steps.check.outputs.supported == 'true' && startsWith(github.ref, 'refs/tags/')
+        continue-on-error: true
+        with:
+          token: ${{ secrets.RELEASE_TOCKEN_GITHUB }}
+          include_commit_body: true
+
+      - name: Write changelog to file
+        if: steps.check.outputs.supported == 'true' && startsWith(github.ref, 'refs/tags/') && steps.changelog.outcome == 'success'
+        run: |
+          cat <<'__CHANGELOG_JSON_EOF__' | jq -r . > CHANGELOG.md
+          ${{ toJSON(steps.changelog.outputs.changes) }}
+          __CHANGELOG_JSON_EOF__
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        if: steps.check.outputs.supported == 'true' && startsWith(github.ref, 'refs/tags/') && steps.changelog.outcome == 'success'
+        with:
+          files: |
+            *.deb
+          body_path: CHANGELOG.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOCKEN_GITHUB }}

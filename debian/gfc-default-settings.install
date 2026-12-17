@@ -1,1 +1,2 @@
 data/sudo etc/sudoers.d
+version/ etc/gfc-default-settings

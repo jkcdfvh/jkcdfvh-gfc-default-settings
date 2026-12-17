@@ -32,17 +32,21 @@ jobs:
             find debian -maxdepth 2 -type f
           fi
 
-      - name: Build package
+- name: Build package
         run: |
-          dpkg-buildpackage -us -uc -b
+          dpkg-buildpackage -us -uc -b -j"$(nproc)"
 
-      - name: List generated packages
+      - name: Collect build artifacts
         run: |
-          ls -la ../*.deb || true
+          mkdir -p dist
+          find .. -maxdepth 1 -type f \
+            \( -name "*.deb" -o -name "*.changes" -o -name "*.buildinfo" \) \
+            -exec cp -t dist/ {} +
+          ls -la dist
 
       - name: Upload deb artifacts
         uses: actions/upload-artifact@v4
         with:
           name: gfc-default-settings-deb
-          path: ../*.deb
+          path: dist/
           if-no-files-found: error

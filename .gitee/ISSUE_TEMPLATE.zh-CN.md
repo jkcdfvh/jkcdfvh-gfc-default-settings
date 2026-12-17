@@ -1,4 +1,5 @@
-### 该问题是怎么引起的？
+### 问题原因？
+What is the cause of the problem?
 
 
 
@@ -8,7 +9,7 @@
 
 
 ### 报错信息
-
+Error message
 
 
 

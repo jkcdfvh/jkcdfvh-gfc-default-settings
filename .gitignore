@@ -6,5 +6,4 @@ bin-release/
 
 
 # debian
-debian/
-data/
+version/
